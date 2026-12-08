@@ -1,0 +1,556 @@
+# Learning Log: A Production-Style AWS + Docker Pipeline
+
+This is my running notebook for the course. Each phase gets a section with
+**what we built**, **why it matters**, **key concepts**, and **the commands I ran**.
+
+---
+
+## The big picture
+
+### Target architecture
+
+```
+  YOUR LAPTOP                 GITHUB                              AWS (ca-central-1)
+  ───────────                 ──────                              ──────────────────
+  edit code
+     │ git push
+     ▼
+  feature branch ──► Pull Request ──► CI workflow
+                         │              lint · unit tests · docker build · Trivy scan
+                         │  (can't merge until CI is green)
+                         ▼
+                     merge to main ──► CD workflow
+                                         │ 1. build image, tag it with the git SHA
+                                         │ 2. log in to AWS with OIDC (no stored keys)
+                                         │ 3. push image ───────────────────────► ECR (image registry)
+                                         │ 4. deploy to staging ──────────────┐
+                                         │ 5. wait for manual approval        │
+                                         │ 6. deploy to prod ───────────┐     │
+                                                                        ▼     ▼
+                                    ┌──────────── VPC (2 public subnets, 2 AZs, no NAT) ───────────┐
+  browser ──HTTP──► Application Load Balancer (one, shared)                                         │
+                    │   :80   ──► ECS service "prod"    ──► Fargate task (your container)           │
+                    │   :8080 ──► ECS service "staging" ──► Fargate task (your container)           │
+                    │   health checks hit /health; bad deploys roll back (circuit breaker)          │
+                    └───────────────────────────────────────────────────────────────────────────────┘
+                         container logs ──► CloudWatch Logs
+                         5xx / unhealthy ──► CloudWatch Alarm ──► email
+
+  Terraform (run from your laptop) creates the AWS side. Its "state" lives in S3, with locking.
+```
+
+### Phase roadmap
+
+| # | Phase | You'll end up with |
+|---|-------|--------------------|
+| – | Environment setup | Docker, git, gh, AWS CLI, Terraform installed and configured |
+| 0 | AWS account basics | Root MFA, an SSO admin user, `aws` CLI login via SSO, a $10/month budget alert |
+| 1 | The app | FastAPI app with `/` (version + commit SHA) and `/health`, unit tests, running locally |
+| 2 | Docker | Multi-stage Dockerfile (non-root), `.dockerignore`, `docker-compose.yml` |
+| 3 | Git + GitHub | GitHub repo, branches, pull requests, protected `main` |
+| 4 | CI | GitHub Actions on every PR: lint, test, build, Trivy scan, required to merge |
+| 5 | Infrastructure as code | Terraform with S3 remote state, ECR, GitHub OIDC provider, least-privilege deploy role |
+| 6 | Runtime | VPC, ECS cluster, Fargate service, ALB, CloudWatch Logs, first deploy in the browser |
+| 7 | CD | Auto-deploy to staging on merge, manual approval to prod, automatic rollback demo |
+| 8 | Observability | CloudWatch alarm on 5xx / unhealthy targets, reading logs to debug |
+| 9 | Wrap-up | End-to-end review, what real companies add next, `terraform destroy` and rebuild |
+
+### Rough costs (ca-central-1, estimates; exact numbers given before each resource is created)
+
+| What | When | Approx. cost |
+|------|------|--------------|
+| IAM Identity Center, IAM roles, OIDC provider, AWS Budgets | Phase 0, 5 | Free |
+| S3 bucket for Terraform state | Phase 5 | A few cents a month |
+| ECR image storage | Phase 5+ | ~$0.10 per GB-month (our images are tiny) |
+| Application Load Balancer | Phase 6+ | ~$0.60/day (~$18/month) |
+| Fargate task, 0.25 vCPU / 0.5 GB | Phase 6+ | ~$0.33/day each (~$10/month); we'll run 2 (staging + prod) |
+| Public IPv4 addresses | Phase 6+ | ~$0.12/day each (~$3.65/month); ALB uses 2, each task 1 |
+| CloudWatch Logs + 1-2 alarms | Phase 6+ | Cents (7-day log retention) |
+| **Everything running at once** | | **~$1.70/day, ~$50/month** |
+
+**Cost strategy:** the "foundation" (state bucket, ECR, IAM) costs almost nothing and can stay up.
+The "runtime" (ALB + Fargate) is the expensive part, so we tear it down with `terraform destroy`
+between study sessions and bring it back in a few minutes. That habit is part of the lesson.
+
+---
+
+## Setup: environment check (2026-12-06)
+
+### What we're doing and why
+
+Every tool in a pipeline is a **CLI** (command-line interface): a program you drive by typing
+commands. Before building anything, we make sure each one is installed and on the **PATH**
+(the list of folders Windows searches when you type a command name).
+
+| Tool | Command | What it's for in our pipeline |
+|------|---------|-------------------------------|
+| Docker Desktop | `docker` | Builds and runs containers on your laptop |
+| Git | `git` | Tracks every change to your code (version control) |
+| GitHub CLI | `gh` | Talks to GitHub from the terminal (repos, PRs, workflow runs) |
+| AWS CLI v2 | `aws` | Talks to AWS from the terminal (login, ECR, ECS, logs) |
+| Terraform | `terraform` | Describes AWS infrastructure as code and creates it |
+| Python | `python` | Runs the app and its tests locally |
+
+**winget** is Windows' built-in package manager: one command downloads and installs a tool
+from a trusted catalog, instead of clicking through installers from websites.
+
+### What we found
+
+- Windows 11 Pro, 64-bit
+- Already installed: Docker 29.10.1 (engine running, Linux containers), Git 2.56.0, Python 3.12.10, winget 1.29
+- Missing: GitHub CLI, AWS CLI, Terraform
+- Git has no name/email configured yet
+
+After installing, everything checks out:
+
+- GitHub CLI 2.106.1, AWS CLI 2.43.3, Terraform 1.17.2
+- Git name and email set, default branch `main`
+
+**Lesson learned:** a freshly installed tool isn't found by terminals that were already open,
+because they read the PATH when they start. Open a new terminal after installing.
+
+### Commands
+
+```powershell
+# Install the missing tools
+winget install --id GitHub.cli -e
+winget install --id Amazon.AWSCLI -e
+winget install --id Hashicorp.Terraform -e
+
+# (Open a NEW terminal so the PATH refreshes, then verify)
+gh --version
+aws --version
+terraform -version
+
+# Tell git who you are (stamped on every commit)
+git config --global user.name "Your Name"
+git config --global user.email "you@example.com"
+git config --global init.defaultBranch main
+```
+
+---
+
+## Phase 0: AWS account basics ✅ (2026-12-06)
+
+### Summary
+
+- **Built:** an AWS account (Paid plan) with MFA on root, a $10/month budget alerting at 85% actual,
+  100% forecasted and 100% actual, an AWS Organization, IAM Identity Center in ca-central-1 with an
+  `Admins` group, an `AdministratorAccess` permission set, an MFA-protected admin user, and an
+  AWS CLI profile `aws-learn` that logs in via SSO (set as the default with `AWS_PROFILE`).
+- **Big idea:** *no long-lived credentials.* Humans and machines borrow roles and get temporary
+  credentials. The root user is locked away; nothing anywhere holds a permanent access key.
+- **Verified:** `aws sts get-caller-identity` returns an `assumed-role/AWSReservedSSO_AdministratorAccess_.../...` ARN.
+
+### Check questions (with answers)
+
+1. *Token expired. What do you run, and why is expiry good?* `aws sso login`. Expiry limits
+   the damage window: leaked credentials stop working within hours, while a leaked access key
+   works until someone notices and deletes it.
+2. *Forecast says $12 on a $10 budget. Has AWS stopped anything?* No. Budgets only alert.
+   Find *what* costs money (Billing → Bills, or Cost Explorer grouped by service), then remove
+   it yourself, which for us will mean `terraform destroy`.
+3. *Why an assumed role instead of root?* Root can do everything, including closing the account
+   and changing billing. Its powers can't be limited, and its login never expires. A role's
+   credentials are temporary, its permissions can be narrowed, and logs record which named
+   person used it.
+
+### Decision: Free plan vs Paid plan
+
+New AWS accounts choose a plan at sign-up. Both plans get the same sign-up credits
+(USD $100, plus up to $100 more for completing getting-started activities).
+
+| | Free plan | Paid plan |
+|---|---|---|
+| Charges | None; services that could burn credits are blocked | Pay-as-you-go once credits are used |
+| Lifetime | Account **closes** after 6 months or when credits run out (upgrade within 90 days to keep it) | Permanent |
+| AWS Organizations / IAM Identity Center | Joining Organizations **forces an upgrade** to Paid | Available |
+
+**We chose the Paid plan**, because Phase 0 needs IAM Identity Center (which needs AWS
+Organizations), and a real pipeline account shouldn't expire after six months. The sign-up
+credits should still cover most of this course, and the $10 budget alert is our safety net.
+
+### Steps
+
+1. ✅ Create the account (root user email + password, Paid plan, Basic support)
+2. ✅ Put MFA on the root user, immediately
+3. ✅ Budget alert: Billing and Cost Management → Budgets → "Monthly cost budget" template, $10,
+   email alerts. Also turn on "IAM user and role access to Billing information" (Account page,
+   as root) so the admin user we create next can see billing.
+4. IAM Identity Center admin user (in ca-central-1):
+   enable Identity Center with AWS Organizations → create group `Admins` and your user →
+   permission set `AdministratorAccess` → assign group + permission set to the account →
+   accept the email invite, set password, register MFA → save the **AWS access portal URL**
+   → sign out of root, sign in through the portal from now on. ✅
+5. AWS CLI login with SSO:
+
+```powershell
+# One-time setup: answers go into ~/.aws/config (no secrets stored there)
+aws configure sso
+#   SSO session name:         learning
+#   SSO start URL:            https://d-xxxxxxxxxx.awsapps.com/start
+#   SSO region:               ca-central-1
+#   SSO registration scopes:  (Enter for default)
+#   -> browser opens, approve; account + AdministratorAccess role auto-picked
+#   Default client Region:    ca-central-1
+#   CLI default output format: json
+#   Profile name:             aws-learn
+
+# "Who am I?" -- the first command to run whenever AWS access is confusing
+aws sts get-caller-identity --profile aws-learn
+
+# Make aws-learn the default for every new terminal (and for Terraform later)
+[Environment]::SetEnvironmentVariable('AWS_PROFILE', 'aws-learn', 'User')
+
+# Daily use: when credentials expire, log in again
+aws sso login
+aws sso logout
+```
+
+### Concepts
+
+- **Root user**: the email address you signed up with. It can do *anything*, including closing
+  the account and changing billing, so you lock it away and almost never use it.
+- **MFA (multi-factor authentication)**: a second proof of identity beyond the password,
+  such as a code from an authenticator app or a passkey. A stolen password alone is then useless.
+- **Region**: a geographic cluster of AWS data centres. We use `ca-central-1` (Canada Central).
+  Most resources live in one region, so if the console "loses" something, check the region picker.
+- **AWS Budgets**: watches your spending and emails you when it crosses a threshold. It's an
+  *alarm*, not a hard cap: AWS won't stop your resources when the budget is hit. The real
+  protection is noticing quickly and running `terraform destroy`.
+- **Actual vs forecasted alerts**: "actual" fires when real spend crosses the line; "forecasted"
+  fires when AWS predicts you'll cross it by month-end. Forecasted gives you an early warning.
+- **Credits and budgets**: by default a budget counts usage *before* credits are applied, so it
+  warns you even while credits are paying the bill. That's what we want, because credits run out.
+- **IAM (Identity and Access Management)**: AWS's system for *who* can do *what* to *which* resources.
+  Everything in AWS is checked against IAM on every API call.
+- **Policy**: a JSON document listing allowed (or denied) actions, e.g. "may push images to this
+  ECR repository". `AdministratorAccess` is a policy that allows everything.
+- **Role**: a set of permissions that someone or something *temporarily* takes on ("assumes"),
+  receiving short-lived credentials. No permanent password or key. Our GitHub pipeline will
+  use a role too.
+- **IAM Identity Center** (formerly AWS SSO): the recommended place to create *human* logins.
+  You sign in once at your **access portal**, and it hands you short-lived role credentials.
+- **Permission set**: Identity Center's template for a role (e.g. AdministratorAccess). Assigning
+  a group + permission set to an account creates a role in that account for those people.
+- **AWS Organizations**: groups multiple AWS accounts under one "management account" (ours).
+  Real companies give each environment its own account (dev / staging / prod) for isolation;
+  we use one account to keep it simple and cheap, and keep staging and prod apart by naming.
+- **SSO (single sign-on)**: one login that grants access to many things.
+- **CLI profile**: a named set of settings in `~/.aws/config` (which account, which role, which
+  region). `--profile aws-learn` or the `AWS_PROFILE` environment variable picks one.
+- **Environment variable**: a named value every program started from your terminal can read.
+  The AWS CLI and Terraform both read `AWS_PROFILE`.
+- **STS (Security Token Service)**: the AWS service that hands out temporary credentials.
+  `aws sts get-caller-identity` asks it "who am I right now?"
+- **ARN (Amazon Resource Name)**: the unique ID of anything in AWS, shaped like
+  `arn:aws:<service>:<region>:<account-id>:<resource>`.
+
+---
+
+## Phase 1: The app ✅ (2026-12-08)
+
+### Summary
+
+- **Built:** a FastAPI app with `/` (version, commit, environment) and `/health`, three passing unit
+  tests, clean lint, a `.gitignore` in place before git even exists, and pinned dependencies split
+  into run-time vs dev-only.
+- **Ran it:** in a Python 3.12 venv on `http://127.0.0.1:8001`, and watched a test fail when
+  `/health` was deliberately broken.
+- **Debugged:** a misleading WinError 10013 that turned out to be another app holding port 8000.
+- **Big idea:** the app reports *what is running*, and it learns its commit and environment from
+  the outside (environment variables), so the same code runs everywhere.
+
+### Check questions (with answers)
+
+1. *Why split `requirements.txt` and `requirements-dev.txt`?* Only what the app needs to run goes
+   into the production image. Fewer packages means a smaller, faster image and fewer places
+   for vulnerabilities (Trivy will scan every package in the image in Phase 4).
+2. *Where does the real commit come from, and why an environment variable?* A commit SHA is
+   computed from the commit's contents, so you can't type it into the code: editing the code
+   would make a new commit with a different SHA. Instead the **build** stamps it on: GitHub
+   Actions knows which commit it's building, passes it to `docker build`, and it becomes the
+   `GIT_SHA` environment variable inside the image. (Like a serial number stamped at the
+   factory, not printed in the blueprint.)
+3. *What stops `.env` reaching GitHub, and how could it still leak?* `.gitignore` stops git from
+   *offering* to track it. It can still leak if: it was committed before the rule existed
+   (`.gitignore` doesn't affect already-tracked files); someone forces it with `git add -f`;
+   the secret is copied into a tracked file; or it's baked into a Docker image (next phase:
+   `.dockerignore`). If a secret is ever committed, deleting it later isn't enough, because git
+   history keeps it. **Rotate** it (change the password) immediately.
+
+### What we're building
+
+A tiny FastAPI web app whose only job is to report **what is running**:
+
+- `GET /` returns `{"message", "version", "commit", "environment"}`
+- `GET /health` returns `{"status": "ok"}` (the load balancer will call this in Phase 6)
+
+### Files
+
+| File | Purpose |
+|------|---------|
+| `.gitignore` | Patterns git must never track: secrets (`.env`, keys), the venv, caches, Terraform state |
+| `requirements.txt` | Packages needed to **run** the app (pinned with `==`); these go in the Docker image |
+| `requirements-dev.txt` | Extra packages for **developing**: pytest, httpx2, ruff |
+| `pyproject.toml` | Settings for pytest and ruff |
+| `app/__init__.py` | Holds `__version__` (Semantic Versioning: MAJOR.MINOR.PATCH) |
+| `app/main.py` | The web app: two endpoints |
+| `tests/test_main.py` | Three unit tests |
+
+### Commands
+
+```powershell
+cd C:\Code\aws-build
+py -3.12 -m venv .venv                       # create a virtual environment (same Python as the Docker image)
+.\.venv\Scripts\Activate.ps1                 # activate it; the prompt gains a "(.venv)" prefix
+python -m pip install -r requirements-dev.txt
+ruff check .                                 # lint: "All checks passed!"
+pytest                                       # test: "3 passed"
+uvicorn app.main:app --reload --port 8001    # run: http://127.0.0.1:8001  (Ctrl+C to stop)
+                                             # (8001, because another project of mine already uses 8000)
+deactivate                                   # leave the venv when done
+```
+
+### Concepts
+
+- **Virtual environment (venv)**: a private folder of Python packages for one project, so projects
+  don't fight over versions. Lives in `.venv/` and is never committed (it's in `.gitignore`).
+- **Dependency pinning**: `fastapi==0.165.2` means "exactly this version". Unpinned dependencies
+  change underneath you, so a build that worked yesterday breaks today. (Real teams go further with a
+  *lock file* that pins every sub-dependency too, using tools like `uv` or `pip-tools`.)
+- **Endpoint / route**: a URL path the app answers, e.g. `/health`.
+- **JSON**: the text format web APIs use to send data: `{"key": "value"}`.
+- **Health check**: an endpoint that just says "I'm alive". Load balancers and ECS use it to decide
+  whether to send traffic to a container or replace it.
+- **Environment variables at runtime**: the code can't know its own git commit or whether it's in
+  staging or prod, so the pipeline tells it via `GIT_SHA` and `APP_ENV`. Same code, different config.
+- **Unit test**: a small automatic check of one piece of code. If someone breaks `/health`,
+  the test fails before it ever reaches AWS.
+- **Linter (ruff)**: reads code *without running it* and flags bugs and style problems.
+- **Deprecation warning**: a library saying "this still works but will be removed". While writing
+  this phase, Starlette warned that `httpx` was deprecated for its TestClient in favour of `httpx2`,
+  so we switched. Reading warnings, not ignoring them, keeps upgrades painless.
+- **Port**: a numbered "door" on a computer. Only one program can listen on a given port at a time.
+  `127.0.0.1` (also called `localhost`) means "this computer only".
+
+### Debugging log: `[WinError 10013] ... forbidden by its access permissions`
+
+**Symptom:** `uvicorn` failed to start with WinError 10013.
+
+**The misleading part:** the message sounds like a permissions problem, but on Windows the same
+error appears when **another program is already listening on the port**. (The other program
+claimed the port exclusively, so Windows reports "access denied" instead of "address already in use".)
+Error messages are clues, not verdicts.
+
+**How we found the cause:**
+
+```powershell
+# 1. Is anything already listening on port 8000?  -> yes, process ID 17936
+Get-NetTCPConnection -LocalPort 8000 -State Listen
+
+# 2. What is that process, and what command started it?  -> my finance-tracker app (run.py)
+Get-CimInstance Win32_Process -Filter "ProcessId=17936" | Select-Object Name, CommandLine
+
+# 3. (Other common cause) Has Windows reserved the port for Hyper-V / Docker?  -> no
+netsh interface ipv4 show excludedportrange protocol=tcp
+```
+
+**Fix:** run this app on a different port with `--port 8001`, leaving the other app alone.
+
+---
+
+## Phase 2: Docker ✅ (2026-12-08)
+
+### Summary
+
+- **Built:** a multi-stage `Dockerfile` (Python 3.12 slim, Debian trixie) that runs as non-root user
+  `app` (uid 10001), a `.dockerignore` that keeps secrets and junk out of the build context, and a
+  `compose.yaml` for local dev with live reload and a `/health` health check.
+- **Did:** built and ran the image, proved it's non-root with `id`, stamped `GIT_SHA` with a build
+  argument, watched layer caching make rebuilds fast, and ran it with Compose until `(healthy)`.
+- **Debugged:** containers stuck in `Created` turned out to be Docker Desktop using the Docker VMM engine;
+  fixed by installing WSL and switching to the WSL 2 engine.
+- **Big idea:** an image is a sealed, identical package; the same `aws-build` image will run in CI,
+  staging and prod, with only environment variables (`APP_ENV`, `GIT_SHA`) differing.
+
+### Check questions (with answers)
+
+1. *Run the same image three times: how many images and containers?* **1 image, 3 containers.**
+   The Dockerfile is the recipe, the image is the batch of identical frozen meals it produced,
+   and each container is one meal heated and served. Many containers can come from one image.
+2. *What if `COPY app/` came before `pip install`?* Docker reuses a cached layer only if it and
+   **every layer before it** are unchanged. With code copied first, every edit to `main.py` would
+   invalidate the `pip install` layer, so every build re-downloads and reinstalls all packages:
+   slower builds on your laptop *and* in CI. With our order, `pip install` re-runs only when
+   `requirements.txt` changes. **Rule: least-frequently-changed steps first.**
+3. *What if the app listens on `127.0.0.1` inside the container?* The browser fails ("connection
+   reset" / "unable to connect"). Inside a container, `127.0.0.1` means *the container itself*.
+   Docker's port mapping delivers traffic to the container's network interface, not its loopback,
+   so nothing answers. Sneaky part: the Compose health check runs *inside* the container, so it
+   would still say `(healthy)`. On AWS the load balancer checks from outside, so the tasks would
+   fail health checks and be replaced in a loop.
+
+```powershell
+# Try #2: edit app/main.py, rebuild, and see "pip install" stay CACHED
+docker build -t aws-build:dev .
+# Try #3: override the command to listen on 127.0.0.1, then browse to http://127.0.0.1:8001
+docker run --rm -p 8001:8000 aws-build:dev uvicorn app.main:app --host 127.0.0.1 --port 8000
+```
+
+### Images vs containers vs registries
+
+| Thing | What it is | Analogy |
+|-------|-----------|---------|
+| **Dockerfile** | The recipe: step-by-step instructions to build an image | A recipe card |
+| **Image** | A sealed, read-only package: OS files + Python + dependencies + your code | A frozen ready meal: identical every time |
+| **Container** | A running instance of an image, with its own processes and network | A meal that's been heated and served; you can heat many from the same batch |
+| **Registry** | A server that stores images so other machines can pull them | The warehouse that stocks the meals |
+| **Tag** | A label on an image version, e.g. `aws-build:dev` or `aws-build:a3f9c21` | The label on the box |
+
+Docker Hub is the public registry our `python:3.12-slim-trixie` base image comes from.
+**ECR** (Elastic Container Registry) is AWS's private registry; ECS pulls our images from there (Phase 5).
+
+### Files
+
+| File | Purpose |
+|------|---------|
+| `Dockerfile` | Multi-stage build: `builder` installs deps into `/opt/venv`; `runtime` copies only the venv + `app/`, runs as user `app` (uid 10001) |
+| `.dockerignore` | Keeps secrets (`.env`, keys), `.git`, venvs, tests and docs out of the build context |
+| `compose.yaml` | Local dev: builds the image, maps laptop 8001 → container 8000, live-reloads `app/`, health checks `/health` |
+
+### Commands
+
+```powershell
+docker build -t aws-build:dev .                          # build an image from the Dockerfile in "." and tag it
+docker images aws-build                                  # list our images and their sizes
+docker run --rm -p 8001:8000 aws-build:dev               # run it; browse http://127.0.0.1:8001  (Ctrl+C stops)
+docker run --rm aws-build:dev id                         # run a different command in the image: who am I?
+docker build --build-arg GIT_SHA=test123 -t aws-build:dev .   # stamp the commit; watch the CACHED layers
+docker image history aws-build:dev                       # see the image's layers
+docker compose up --build                                # build + run with compose (Ctrl+C stops)
+docker compose ps                                        # status, including (healthy)
+docker compose down                                      # stop and remove the container
+docker build --check .                                   # lint the Dockerfile without building
+```
+
+### Concepts
+
+- **Layer**: each Dockerfile instruction produces a layer; layers are cached and reused if
+  nothing they depend on has changed. Order matters: put slow, rarely-changing steps (installing
+  dependencies) *before* fast, often-changing ones (copying code).
+- **Multi-stage build**: several `FROM`s in one Dockerfile. Earlier stages do messy work (installing,
+  compiling); the final stage copies out only the results, so tools and leftovers never ship.
+- **Non-root user**: by default a container runs as root. If the app is ever exploited, the attacker
+  inherits those powers. `USER app` means they'd get a user who can't even modify the app's own files.
+- **Build context**: the folder (`.`) Docker sends to the builder. `.dockerignore` filters it.
+- **Build argument (`ARG`)** vs **environment variable (`ENV`)**: an ARG exists only while building;
+  we copy it into an ENV so the running app can read it. This is how `GIT_SHA` gets stamped in.
+- **Port mapping (`-p 8001:8000`)**: `LAPTOP:CONTAINER`. Each container has its own network, so
+  the app can use 8000 inside even though 8000 is taken on the laptop.
+- **`0.0.0.0` vs `127.0.0.1`**: inside a container, `127.0.0.1` means "only this container".
+  A server must listen on `0.0.0.0` (all interfaces) to accept traffic from outside it.
+- **Bind mount (volume)**: shares a laptop folder into a container. Great for dev live-reload;
+  never used in production, where the code is baked into the image.
+- **Container states**: `Created` (made but never started), `Up` (running), `Exited (code)` (stopped;
+  code 0 = clean exit, anything else = crashed). `docker ps` shows only running ones; `docker ps -a` shows all.
+
+### Debugging log: browser says "Unable to connect" to http://127.0.0.1:8001
+
+**Symptom:** `docker run --rm -p 8001:8000 aws-build:dev` printed nothing and the browser couldn't connect.
+
+**Method: narrow it down one layer at a time.**
+
+```powershell
+# 1. Is the container running?  -> no running containers at all
+docker ps
+
+# 2. What about stopped ones?  -> two containers stuck in "Created": they were made but NEVER started
+docker ps -a
+
+# 3. Isolate: is it the port, or Docker itself? Run with no port at all.  -> it hung too
+docker run --rm aws-build:dev id
+
+# 4. Read the engine's own logs  -> "healthcheck failed fatally" and i/o timeouts inside Docker Desktop's VM
+Get-Content "$env:LOCALAPPDATA\Docker\log\vm\init.log" -Tail 50
+```
+
+**Cause:** Docker Desktop's engine (the Linux VM it runs containers in) had got stuck. Building images
+still worked, but starting any container hung. Not our app, not our Dockerfile, not the port.
+
+**First fix attempt:** Docker Desktop → Restart. **Didn't work.** Digging deeper:
+
+```powershell
+# 5. Did the restart actually restart everything?  -> the Windows-side processes still dated from Dec 6!
+Get-Process "Docker Desktop", "com.docker.backend" | Select-Object ProcessName, StartTime
+
+# 6. Follow the request trail in the engine log  -> "create", "attach" and "wait" arrived, but "start" NEVER did
+Select-String -Path "$env:LOCALAPPDATA\Docker\log\vm\init.log" -Pattern "containers/create|/attach|/wait|/start" | Select-Object -Last 10
+```
+
+"Restart" only restarted the Linux VM. The `start` request was getting lost on the **Windows side**
+(the Docker Desktop processes that relay commands into the VM), which had been running for two days.
+
+**Second fix attempt:** fully **Quit** Docker Desktop and relaunch it (processes confirmed new).
+**Still didn't work**, so we followed the `start` request into the Windows-side log:
+
+```powershell
+# 7. Split "docker run" into its parts: create works, start alone hangs
+docker create --name diag-create aws-build:dev id
+docker start diag-create
+
+# 8. Find the start request in the Windows-side log and see where it stops
+Select-String -Path "$env:LOCALAPPDATA\Docker\log\host\monitor.log" -Pattern "diag-create|/start" | Select-Object -Last 10
+
+# 9. Look for errors  -> "[E] starting grpcfuse fileserver: listening on vsock:4099:
+#                         A socket operation encountered a dead network."
+Select-String -Path "$env:LOCALAPPDATA\Docker\log\host\monitor.log" -Pattern "\[E\]|dead network"
+```
+
+**Root cause:** every container start passes through Docker Desktop's **file-sharing service**
+(which shares Windows folders into containers), even when no folders are shared. That service
+couldn't start, because Windows' **Hyper-V socket** (the private channel between Windows and the
+Linux VM) was reporting a "dead network". The error had been in the logs since at least Dec 7,
+and Windows hadn't been rebooted since Dec 6. Restarting Docker can't fix a broken channel *in Windows*.
+
+**Third fix attempt:** restart Windows. **Still failed**, with the same "dead network" error right after boot.
+So the channel isn't *stuck*; it never works in this setup. Checking the configuration:
+
+```powershell
+# 10. Which engine is Docker Desktop using?  -> "EngineTypeWindows": "docker-vmm"
+Get-Content "$env:APPDATA\Docker\settings-store.json"
+
+# 11. Is WSL installed?  -> no
+wsl --status
+```
+
+Docker Desktop was set to its **Docker VMM** engine (a newer, less common option), not the standard
+**WSL 2** engine Docker recommends on Windows. Its file-sharing channel can't open on this machine.
+
+**Fix:** install WSL (`wsl --install --no-distribution` in an Administrator terminal, then reboot),
+switch Docker Desktop → Settings → General → engine to **WSL 2**, then rebuild the image (each engine
+keeps its own image storage).
+
+After `wsl --install`, `wsl --status` claimed "virtualization is not enabled". It wasn't a BIOS problem
+(`(Get-CimInstance Win32_Processor).VirtualizationFirmwareEnabled` was `True`); Windows simply had a
+**reboot pending** to activate Virtual Machine Platform. After the reboot and the engine switch:
+`EngineTypeWindows = wsl2`, and `docker run --rm aws-build:dev id` returns `uid=10001(app)`. ✅ **Resolved.**
+
+**Lesson:** if a failure survives every restart, stop restarting and check the **configuration**.
+"Same error after a clean reboot" means it's not a stuck state; it's how the system is set up.
+
+**Lessons:** read logs for `[E]`/`error` lines near the time of the failure; a symptom that survives
+restarting an app usually lives *below* that app, in the operating system.
+
+**Lesson:** when something doesn't work, first prove *which layer* is broken (browser → port → container
+→ Docker engine) before changing code. Step 3 ruled out the port in one command.
+
+---
+
+## Glossary
+
+- **CLI**: command-line interface; a program you control by typing commands.
+- **PATH**: the list of folders Windows searches when you type a command name.
+- **Package manager**: a tool that installs and updates software from a catalog (winget on Windows).
+- **Pipeline**: the automated path code takes from your laptop to production: test, build, ship.
+- **Staging / prod**: staging is a production-like copy where changes land first; prod (production) is what real users hit.

@@ -1,0 +1,36 @@
+# Docker Compose: describe how to run the app locally in one file, instead of
+# remembering long "docker run" commands.
+#
+#   docker compose up --build     build the image and start the app
+#   docker compose down           stop and remove the container
+#
+# This file is for LOCAL DEVELOPMENT only. AWS will run the same image with
+# settings from Terraform (Phase 6), not from this file.
+
+services:
+  web:
+    build:
+      context: .
+      args:
+        # Stamp the image with $env:GIT_SHA if you set it, otherwise "local"
+        GIT_SHA: ${GIT_SHA:-local}
+    image: aws-build:local
+    ports:
+      # "LAPTOP:CONTAINER": your browser uses 8001, the app listens on 8000 inside.
+      # (8001 because another app on this laptop already uses 8000.)
+      - "8001:8000"
+    environment:
+      APP_ENV: local-docker
+    # Dev convenience: share the app/ folder from your laptop into the container
+    # and restart on every save, so you don't rebuild the image for each edit.
+    volumes:
+      - ./app:/app/app:ro
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    # Docker checks /health itself and reports the container as healthy or unhealthy,
+    # the same idea the AWS load balancer will use in Phase 6.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

@@ -1,0 +1,27 @@
+# .gitattributes: tells git how to treat files, especially LINE ENDINGS.
+#
+# Windows ends each line of text with two invisible characters (CRLF: \r\n).
+# Linux and macOS use one (LF: \n). Our code runs in Linux containers and on
+# Linux CI machines, so a stray \r can break things (e.g. a shell script fails
+# with "bad interpreter: /bin/sh^M"). It also makes diffs show every line as
+# "changed" when only the line endings differ.
+#
+# Rule: store every text file in the repo with LF, and check it out with LF,
+# no matter whose machine it is. Notepad on Windows 10/11 handles LF fine.
+
+# Default: let git detect text files and normalize them to LF.
+* text=auto eol=lf
+
+# Windows-only scripts must keep CRLF to run correctly on Windows.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files: never touch their bytes, never try to diff them as text.
+*.png  binary
+*.jpg  binary
+*.jpeg binary
+*.gif  binary
+*.ico  binary
+*.zip  binary
+*.pdf  binary

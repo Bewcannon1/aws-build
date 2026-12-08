@@ -1,0 +1,38 @@
+# .dockerignore: files Docker must NOT send to the build ("the build context").
+# Like .gitignore, but for images. It keeps builds fast and keeps secrets out of images,
+# even if someone later writes a careless "COPY . ." in the Dockerfile.
+
+# Secrets and credentials
+.env
+.env.*
+*.pem
+*.key
+.aws/
+
+# Git history (large, and can contain old secrets)
+.git/
+
+# Local Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Things the running app doesn't need
+tests/
+requirements-dev.txt
+*.md
+.github/
+terraform/
+.terraform/
+*.tfstate
+*.tfstate.*
+
+# Editors, OS and tool settings
+.vscode/
+.idea/
+.claude/
+Thumbs.db
+.DS_Store

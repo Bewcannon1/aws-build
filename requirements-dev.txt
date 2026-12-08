@@ -1,0 +1,5 @@
+# Packages for DEVELOPING and TESTING. Not shipped in the Docker image.
+-r requirements.txt   # include everything the app needs to run, too
+pytest==9.2.0         # test runner
+httpx2==2.18.1        # HTTP client that FastAPI's TestClient uses under the hood
+ruff==0.17.6          # linter: catches bugs and style problems without running the code

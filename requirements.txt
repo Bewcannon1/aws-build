@@ -1,0 +1,4 @@
+# Packages the app needs to RUN. These are the only ones that go into the Docker image.
+# "==" pins an exact version, so every build installs the same thing.
+fastapi==0.165.2
+uvicorn==0.56.0

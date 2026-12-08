@@ -1,0 +1,15 @@
+# Settings for our Python tools. We don't publish this app as a package,
+# so there is no [project] section here, only tool configuration.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]   # where pytest looks for tests
+pythonpath = ["."]      # lets tests do "from app.main import app"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"   # same Python version we'll use in the Docker image
+
+[tool.ruff.lint]
+# E/W = style errors, F = real bugs (unused imports, undefined names),
+# I = import ordering, B = common bug patterns, UP = outdated syntax
+select = ["E", "W", "F", "I", "B", "UP"]

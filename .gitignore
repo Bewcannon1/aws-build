@@ -1,0 +1,51 @@
+# .gitignore: files git must NEVER track.
+# Each line is a pattern. A trailing "/" means "this folder". "!" means "except this one".
+
+# ── Secrets and credentials (the most important section) ──────────────────────
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+.aws/
+
+# ── Python ────────────────────────────────────────────────────────────────────
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ── Terraform (we'll use this from Phase 5) ───────────────────────────────────
+# Local working folder with downloaded providers (big, machine-specific)
+.terraform/
+# State files can contain secrets and belong in S3, never in git
+*.tfstate
+*.tfstate.*
+.terraform.tfstate.lock.info
+crash.log
+crash.*.log
+# Variable files often hold environment-specific or sensitive values
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+# NOTE: .terraform.lock.hcl is NOT ignored on purpose: it pins provider versions and should be committed.
+
+# ── Editors and operating systems ─────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── Claude Code personal settings ─────────────────────────────────────────────
+.claude/settings.local.json
