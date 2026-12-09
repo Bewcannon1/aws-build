@@ -1,0 +1,41 @@
+# A manual test that GitHub -> AWS OIDC works, and that the deploy role is
+# least-privilege. Run it from the Actions tab or with:
+#   gh workflow run aws-oidc-check.yml
+
+name: AWS OIDC check
+
+on:
+  workflow_dispatch: # manual trigger only
+
+permissions:
+  contents: read
+  id-token: write # lets this job ask GitHub for a signed OIDC ID token
+
+jobs:
+  check:
+    name: Assume the deploy role via OIDC
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Get short-lived AWS credentials (no stored keys!)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          # Stored as a secret, not because it's sensitive on its own (an ARN
+          # isn't a credential), but so GitHub masks it in this PUBLIC repo's logs.
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          mask-aws-account-id: true # print *** instead of the account ID in logs
+
+      - name: Who am I?
+        run: aws sts get-caller-identity
+
+      - name: Allowed - read our own ECR repository
+        run: aws ecr describe-images --repository-name aws-build
+
+      - name: Least privilege - listing S3 buckets must be DENIED
+        run: |
+          if aws s3 ls > /dev/null 2>&1; then
+            echo "::error::The deploy role can list S3 buckets. It should NOT be able to."
+            exit 1
+          fi
+          echo "Good: S3 access was denied, exactly as intended."
