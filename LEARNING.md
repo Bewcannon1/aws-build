@@ -673,6 +673,127 @@ git reset --soft origin/main                    # undo local commits not on GitH
 
 ---
 
+## Phase 4: CI with GitHub Actions ✅ (2026-12-08)
+
+### Summary
+
+- **Built:** `.github/workflows/ci.yml`, which runs on every PR to `main` (and every push to `main`)
+  with two parallel jobs: **Lint and test** (ruff check, ruff format --check, pytest) and **Docker
+  build and scan** (build the image, smoke-test the running container, Trivy vulnerability scan).
+  Both are **required status checks** in the `protect-main` ruleset.
+- **Debugged:** the first run's Trivy scan failed on 7 HIGH CVEs in Debian packages (OpenSSL, zstd)
+  from the base image; fixed by installing Debian security updates in the Dockerfile and making CI
+  always rebuild that layer.
+- **Proved:** PR #4 deliberately broke `/health`; pytest failed and GitHub refused to merge
+  ("the base branch policy prohibits the merge"). Closed without merging.
+- **Big idea:** CI turns "remember to run the tests" into "can't merge unless they pass", checked on
+  a clean machine every time. Different checks catch different things, so you layer them.
+
+### Check questions (with answers)
+
+1. *"Tests pass on my laptop, so CI is redundant": two reasons CI is more trustworthy?*
+   - **Clean, identical environment**: a fresh runner has no leftover files, uncommitted edits,
+     forgotten local installs or different versions. "Works on my machine" often means "works
+     because of something only on my machine".
+   - **It can't be skipped or forgotten**: it runs on every PR automatically, and the ruleset blocks
+     the merge if it fails.
+   - **It's a shared record**: everyone sees the same ✅/❌ and logs, not "trust me, I ran them".
+2. *Why did the Docker job pass while Lint and test failed?* The unit test checks the **content** of
+   the response (`{"status": "ok"}`). The smoke test only checked that `/health` **answered with a
+   success code** (`curl -f` fails only on HTTP errors), and `{"status": "broken"}` still comes back
+   as **200 OK**. To catch it, the smoke test would need to check the response **body** too (e.g.
+   `grep '"status":"ok"'`).
+   **Bigger lesson:** AWS's load balancer health check (Phase 6) also looks only at the status
+   code. A health endpoint that reports a problem should return an error code like **503**, not
+   200 with "broken" in the text, or nothing outside will notice.
+3. *Why pin actions to a commit SHA, not `@v7`?* A tag is a movable label: whoever controls the
+   repo (or an attacker who steals their access) can point it at different code, and every pipeline
+   using that tag runs the new code on its next run. That's what happened to trivy-action in March
+   2026. A SHA is a fingerprint of exact content, so the code you reviewed is the code that runs.
+   Trade-off: pinned actions never update themselves; teams use a bot (e.g. Dependabot) to propose
+   upgrades as PRs that go through CI and review.
+
+### The pipeline so far
+
+```
+PR opened / updated ──► CI ─┬─ Lint and test ────────── ruff check → ruff format --check → pytest
+                            └─ Docker build and scan ── build (GIT_SHA stamped) → smoke test → Trivy
+                                          │
+                       both ✅ required ──┴──► merge allowed (squash) ──► CI runs again on main
+```
+
+### Files
+
+| File | Purpose |
+|------|---------|
+| `.github/workflows/ci.yml` | The CI workflow. Actions pinned to commit SHAs; `permissions: contents: read`; concurrency cancels stale runs. |
+| `Dockerfile` (changed) | Runtime stage now runs `apt-get update && apt-get upgrade` to pick up Debian security fixes. |
+
+### Commands
+
+```powershell
+gh pr checks --watch                 # watch the current branch's PR checks live
+gh pr checks                         # one-off status
+gh run list --branch main            # recent workflow runs on main
+gh run view <run-id> --log-failed    # print only the logs of failed steps
+gh pr close <number> --delete-branch # close (not merge) a PR; close NEEDS the number
+
+# Verify an image contains a fixed package version
+docker run --rm aws-build:dev dpkg-query -W libssl3t64 libzstd1
+```
+
+Ruleset change: Settings → Rules → protect-main → **Require status checks to pass** →
+add `Lint and test` and `Docker build and scan` (checks only appear after they've run once).
+
+### Concepts
+
+- **CI (Continuous Integration)**: automatically build and test every change before it's merged.
+- **GitHub Actions / workflow / trigger**: GitHub's automation; a YAML workflow file; the event that
+  starts it (`pull_request`, `push`).
+- **Runner**: a fresh, temporary VM that runs a job and is then destroyed (clean, reproducible).
+- **Job / step**: jobs run in parallel on separate runners; steps run in order; a failed step fails its job.
+- **Action**: a reusable step (`actions/checkout`, `aquasecurity/trivy-action`).
+- **Status check / required check**: the ✅/❌ a job reports to a PR; "required" means merge is blocked
+  until it passes.
+- **Smoke test**: start the real artifact and see if it responds at all. Catches wrong CMD, wrong
+  port, `127.0.0.1` binding, missing files.
+- **Vulnerability scan / CVE**: comparing every package in the image to a database of publicly known
+  security holes (CVE = Common Vulnerabilities and Exposures ID).
+- **Severity / fixed vs unfixed**: we fail on CRITICAL/HIGH that **have a fix available**.
+- **Supply-chain attack**: compromising a tool everyone depends on instead of attacking you directly
+  (e.g. March 2026: malicious code force-pushed onto trivy-action's version tags).
+- **Pinning to a commit SHA**: a SHA identifies exact content and can't be moved; a tag can.
+- **Least privilege (`permissions: contents: read`)**: give the workflow's token only what it needs.
+- **Base image lag**: official images are rebuilt periodically; OS security fixes can land in between.
+
+### Debugging log: Trivy fails with 7 HIGH vulnerabilities
+
+1. **Which check failed?** `gh pr checks` → only *Docker build and scan*. Trivy runs after build and
+   smoke test, so those passed.
+2. **Read the summary table**: every python-pkg target had 0 findings; `aws-build:ci (debian 13.8)`
+   had 7, so the problem is OS packages from the **base image**, not our code or pinned deps.
+3. **Read the detail table**: only 2 libraries (OpenSSL counted 3 times, plus zstd). Status `fixed`,
+   with a **Fixed Version** listed.
+4. **Find the cause**: in a throwaway container, `apt-get -s upgrade` (simulate) showed the fixed
+   versions already in `Debian-Security`. The python base image simply hadn't been rebuilt yet.
+5. **Choose the fix**: install updates at build time (chosen), wait for upstream (blocks for days),
+   or `.trivyignore` (wrong: only for confirmed false positives, never when a fix exists).
+6. **Avoid the caching trap**: a cached `apt-get upgrade` layer would never fetch newer fixes, so CI
+   uses `pull: true` and `no-cache-filters: runtime`.
+7. **Verify** locally with `dpkg-query -W` (versions matched the Fixed Version column), then CI went
+   green with 0 findings.
+
+**Lesson:** read scanner output top-down: *where* (which target) → *what* (package, CVE) → *is there
+a fix* → *verify the fix against the report*.
+
+### Debugging log: `gh pr close` → "number, url, or branch required"
+
+`gh pr view/checks/merge` infer the PR from the current branch; `gh pr close` deliberately doesn't.
+The usage line said what it needed: `gh pr close 4 --delete-branch`. **Lesson:** read the usage line
+under an error before anything else.
+
+---
+
 ## Glossary
 
 - **CLI**: command-line interface; a program you control by typing commands.
