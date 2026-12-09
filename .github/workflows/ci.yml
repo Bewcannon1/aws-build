@@ -1,0 +1,131 @@
+# CI = Continuous Integration: automatically check every proposed change
+# BEFORE it can be merged into main.
+#
+# GitHub runs this file on its own temporary Linux machines ("runners").
+# Two jobs run in parallel; both must pass for a PR to be mergeable
+# (once we mark them as "required" in the protect-main ruleset).
+
+name: CI
+
+# WHEN this workflow runs ("triggers")
+on:
+  pull_request:          # every PR that targets main (and every new push to that PR)
+    branches: [main]
+  push:                  # after a merge to main, so main itself always shows a status
+    branches: [main]
+
+# Least privilege: the automatic GITHUB_TOKEN can only READ the repo.
+# Nothing here needs to write, so nothing gets write access.
+permissions:
+  contents: read
+
+# If you push again to the same PR while CI is still running, cancel the
+# old run instead of wasting time finishing it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# SECURITY NOTE: every third-party action below is pinned to a full commit SHA,
+# not a tag like @v7. Tags can be moved; in March 2026 attackers force-pushed
+# malicious code onto most trivy-action tags. A SHA can never change.
+# The "# v7.0.1" comment records which release that SHA is, for humans.
+
+jobs:
+  # ----------------------------------------------------------------------------
+  # Job 1: is the Python code clean and do the unit tests pass?
+  # ----------------------------------------------------------------------------
+  test:
+    name: Lint and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false   # don't leave the token in .git/config; we never push
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip                              # reuse downloaded packages between runs
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint (ruff check)
+        run: ruff check --output-format=github .   # "github" format = inline comments on the PR diff
+
+      - name: Check formatting (ruff format)
+        run: ruff format --check .
+
+      - name: Unit tests (pytest)
+        run: pytest -v
+
+  # ----------------------------------------------------------------------------
+  # Job 2: does the Docker image build, actually start and serve traffic,
+  # and is it free of known serious vulnerabilities?
+  # ----------------------------------------------------------------------------
+  docker:
+    name: Docker build and scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # For a PR, use the PR's latest commit; for a push to main, the pushed commit.
+      GIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the image (not pushed anywhere yet)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false                  # Phase 7 will push to ECR; CI only proves it builds
+          load: true                   # keep the image on the runner so we can test and scan it
+          tags: aws-build:ci
+          build-args: GIT_SHA=${{ env.GIT_SHA }}
+          pull: true                   # always fetch the newest python base image
+          cache-from: type=gha         # reuse layers from earlier runs (GitHub Actions cache)
+          cache-to: type=gha,mode=max
+          # ...but never reuse the cached "runtime" stage: its apt-get upgrade must run
+          # fresh every time, or a cached layer would hide newly released security fixes.
+          # The slow pip install lives in the "builder" stage, so it stays cached.
+          no-cache-filters: runtime
+
+      - name: Smoke test (start the container and call it)
+        # A "smoke test" = switch it on and see if smoke comes out. It catches
+        # problems unit tests can't: wrong CMD, app listening on 127.0.0.1, etc.
+        run: |
+          docker run -d --name smoke -p 8000:8000 aws-build:ci
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:8000/health && break
+            echo "Not ready yet (attempt $i), waiting..."
+            sleep 1
+          done
+          echo
+          echo "--- GET / ---"
+          curl -fsS http://127.0.0.1:8000/ | tee response.json
+          echo
+          grep -q "\"commit\":\"${GIT_SHA}\"" response.json
+          echo "Smoke test passed: the image reports commit ${GIT_SHA}"
+
+      - name: Show container logs (only if something failed)
+        if: failure()
+        run: docker logs smoke
+
+      - name: Scan the image for vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: aws-build:ci
+          version: v0.70.0             # Trivy itself, pinned (v0.69.4-0.69.6 were malicious)
+          severity: CRITICAL,HIGH      # only fail on serious problems
+          ignore-unfixed: true         # ignore issues nobody has released a fix for yet
+          exit-code: "1"               # any finding left = fail the job = block the merge
+          format: table
