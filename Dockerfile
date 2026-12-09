@@ -32,6 +32,15 @@ ENV PATH="/opt/venv/bin:$PATH" \
     # Print logs immediately instead of buffering them, so CloudWatch gets them in real time
     PYTHONUNBUFFERED=1
 
+# Install the latest Debian SECURITY FIXES. The python base image is only rebuilt
+# every so often, but Debian publishes fixes in between (e.g. for OpenSSL). Without
+# this step, a fix that already exists wouldn't reach our image until the base image
+# catches up, and the Trivy scan in CI would (rightly) fail the build.
+# Deleting the package lists afterwards saves ~20 MB; they're only needed to install.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+ && rm -rf /var/lib/apt/lists/*
+
 # Create an unprivileged user. If an attacker ever breaks into the app, they get
 # this powerless user instead of root.
 RUN groupadd --system --gid 10001 app \

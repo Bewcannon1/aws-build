@@ -91,8 +91,13 @@ jobs:
           load: true                   # keep the image on the runner so we can test and scan it
           tags: aws-build:ci
           build-args: GIT_SHA=${{ env.GIT_SHA }}
+          pull: true                   # always fetch the newest python base image
           cache-from: type=gha         # reuse layers from earlier runs (GitHub Actions cache)
           cache-to: type=gha,mode=max
+          # ...but never reuse the cached "runtime" stage: its apt-get upgrade must run
+          # fresh every time, or a cached layer would hide newly released security fixes.
+          # The slow pip install lives in the "builder" stage, so it stays cached.
+          no-cache-filters: runtime
 
       - name: Smoke test (start the container and call it)
         # A "smoke test" = switch it on and see if smoke comes out. It catches
