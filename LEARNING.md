@@ -794,6 +794,160 @@ under an error before anything else.
 
 ---
 
+## Phase 5: Terraform foundations ✅ (2026-12-08)
+
+### Summary
+
+- **Built (in AWS, ca-central-1):**
+  - `bootstrap` stack: S3 bucket `aws-build-tfstate-77ae5181` for Terraform state (versioned,
+    encrypted, public access blocked, TLS-only, `prevent_destroy`, old versions expire after 90 days).
+  - `shared` stack (state in that bucket, with S3 native locking): ECR repository `aws-build`
+    (immutable tags, scan on push, lifecycle cleanup), the GitHub OIDC provider, and the
+    `github-actions-deploy` role (trusts only this repo's `main` branch; can only push/read images
+    in this one ECR repo).
+- **Built (in GitHub):** secret `AWS_DEPLOY_ROLE_ARN` (masked in logs), variable `AWS_REGION`, and a
+  manual `AWS OIDC check` workflow.
+- **Proved:** from `main` the workflow gets 1-hour credentials with no stored keys, can read ECR,
+  and is **denied** S3; from `test/oidc-denied` AWS refuses to issue credentials at all.
+- **Debugged:** the first run from `main` was refused because GitHub's token uses the new
+  immutable subject format; found the real claim in CloudTrail and fixed the trust policy.
+- **Cost:** under $0.05/month (no hourly charges yet).
+
+### Check questions (with answers)
+
+1. *`plan` vs `apply`; what does `-/+` warn about?* `plan` is a **read-only preview**: it compares
+   code, state and AWS and shows what *would* change. `apply` makes the changes (after re-planning
+   and asking for `yes`). `-/+` means **replace**: destroy the existing resource and create a new
+   one, because some setting can't be changed in place (the plan marks it `# forces replacement`).
+   Danger: whatever was inside is lost (bucket contents, a database), there may be downtime, and it
+   gets new IDs. Always find the `# forces replacement` line before typing `yes`.
+2. *Why state in S3 with locking, not on a laptop or in git?* State is **Terraform's memory** of
+   what it built.
+   - **Laptop:** lose the laptop, Terraform forgets everything and would try to create duplicates;
+     CI and teammates can't see it.
+   - **Git:** state can contain sensitive values (public repo = published), and every clone has
+     its own copy that drifts out of date; merging two state files corrupts them.
+   - **S3:** one shared copy, **versioned** (undo), encrypted, private, reachable by CI.
+   - **Locking:** like an "occupied" sign on a door. Two applies at once would both write the
+     state and corrupt it; the lock makes the second one wait.
+3. *Why did OIDC pass from `main` but fail from `test/oidc-denied`?* GitHub writes **where the job
+   came from** into the token's `sub` claim (repo + branch), and signs it so it can't be forged.
+   AWS compares that `sub` with the trust policy's allowed value (`StringEquals`):
+   `…:ref:refs/heads/main` matched; `…:ref:refs/heads/test/oidc-denied` didn't, so no credentials.
+   (AWS also checks the signature and that `aud` = `sts.amazonaws.com`.)
+   **Why it matters:** pushing a branch isn't enough to touch AWS. Only code that went through a
+   PR, passed CI and was merged to `main` can deploy.
+
+### Layout
+
+```
+terraform/
+├── bootstrap/   local state (gitignored)   S3 state bucket                       run once
+├── shared/      s3://…/shared/…            ECR, OIDC provider, deploy role       stays up (~free)
+└── runtime/     s3://…/runtime/… (Ph. 6)   VPC, ALB, ECS                         destroyed between sessions
+```
+
+### How GitHub OIDC works
+
+```
+GitHub job ──(1) "give me an ID token"──► GitHub      token says: sub = repo:Bewcannon1@353861317/aws-build@1489168917:ref:refs/heads/main
+           ──(2) token + "assume github-actions-deploy" ──► AWS STS
+AWS STS    ──(3) signature OK? (OIDC provider)  aud = sts.amazonaws.com?  sub matches trust policy?
+           ──(4) yes ──► credentials valid ~1 hour         no ──► "Not authorized to perform sts:AssumeRoleWithWebIdentity"
+```
+
+### Files
+
+| File | Purpose |
+|------|---------|
+| `terraform/bootstrap/versions.tf`, `main.tf` | State bucket (local state). |
+| `terraform/shared/versions.tf` | Provider versions + **S3 backend** (`use_lockfile = true`). |
+| `terraform/shared/main.tf` | Provider, default tags, variables (region, repo, owner/repo IDs). |
+| `terraform/shared/ecr.tf` | ECR repo + lifecycle policy. |
+| `terraform/shared/github_oidc.tf` | OIDC provider, deploy role, trust policy, permissions policy. |
+| `terraform/shared/outputs.tf` | Registry URL and role ARN. |
+| `terraform/*/.terraform.lock.hcl` | Exact provider versions + checksums. **Committed.** |
+| `.github/workflows/aws-oidc-check.yml` | Manual OIDC + least-privilege test. |
+
+### Commands
+
+```powershell
+aws sso login                              # SSO session expired? start here
+aws sts get-caller-identity                # who am I?
+
+cd terraform\bootstrap                     # (or terraform\shared)
+terraform init                             # download providers, set up the backend
+terraform fmt                              # auto-format .tf files
+terraform validate                         # syntax/type check (no AWS calls)
+terraform plan                             # preview: + create, ~ update, - destroy, -/+ replace
+terraform apply                            # re-plans, asks for "yes", then changes AWS
+terraform output                           # show outputs again
+terraform state list                       # what Terraform manages in this stack
+terraform plan -destroy                    # preview a destroy (prevent_destroy makes it error)
+
+aws s3 ls s3://aws-build-tfstate-77ae5181 --recursive   # see remote state files
+terraform output -raw deploy_role_arn | gh secret set AWS_DEPLOY_ROLE_ARN
+gh variable set AWS_REGION --body ca-central-1
+
+gh workflow run aws-oidc-check.yml                       # run on main
+gh workflow run aws-oidc-check.yml --ref <branch>        # run on another branch
+gh run watch
+gh run view <run-id> --log-failed
+
+# Debug "Not authorized to perform sts:AssumeRoleWithWebIdentity": see what AWS received
+aws cloudtrail lookup-events --lookup-attributes AttributeKey=EventName,AttributeValue=AssumeRoleWithWebIdentity --max-results 1 --query "Events[0].CloudTrailEvent" --output text
+gh api repos/Bewcannon1/aws-build/actions/oidc/customization/sub   # the repo's subject format
+```
+
+### Concepts
+
+- **Infrastructure as Code (IaC)**: infrastructure described in files, versioned and reviewed like code.
+- **Terraform / HCL**: the IaC tool / its language (`.tf` files).
+- **Provider**: plugin for one platform's API (`hashicorp/aws`, `hashicorp/random`).
+- **Resource / data source**: something Terraform creates and manages / something it only reads.
+- **State**: Terraform's record mapping code to real resources. Can contain sensitive values:
+  never in git, always encrypted and private.
+- **Backend / remote state**: where state lives. S3 = shared, versioned, backed up.
+- **Locking**: one run at a time; `use_lockfile = true` writes a `.tflock` object in S3 during a run.
+- **Lock file (`.terraform.lock.hcl`)**: pins exact provider versions; commit it.
+- **plan vs apply**: preview (read-only) vs make it so. Read every plan; watch for `-/+`.
+- **Idempotency**: applying the same code again changes nothing ("No changes").
+- **Drift**: AWS changed outside Terraform; the next plan shows it.
+- **`prevent_destroy`**: lifecycle guardrail; Terraform refuses to plan a destroy of that resource.
+- **Stack**: a folder with its own state; split by lifecycle (bootstrap / shared / runtime).
+- **Bootstrap problem**: the state bucket can't store its own creation's state; solved with a tiny
+  local-state stack.
+- **ECR**: AWS's private container registry. **Immutable tags**: a tag can never be overwritten.
+- **OIDC (OpenID Connect)**: GitHub issues a signed ID token per job; AWS exchanges it for
+  short-lived credentials. No stored keys.
+- **OIDC provider**: tells AWS to trust GitHub's token signatures.
+- **Claims (`aud`, `sub`)**: fields inside the token. `aud` = who it's for (`sts.amazonaws.com`),
+  `sub` = who/where it came from (repo + branch or environment).
+- **Immutable subject**: GitHub's 2026 `sub` format with permanent owner/repo IDs, so a look-alike
+  repo with a reused name can't match.
+- **Trust policy vs permissions policy**: WHO may assume the role vs WHAT the role may do.
+- **CloudTrail**: AWS's audit log of API calls, including denied ones. First stop for "access denied".
+- **GitHub secret vs variable**: secrets are masked in logs; variables are plain text.
+
+### Debugging log: OIDC check refused even on `main`
+
+1. `gh run list --workflow aws-oidc-check.yml` → both runs were on `main`, both failed.
+2. `gh run view <id> --log-failed` → 12 identical retries of
+   `Not authorized to perform sts:AssumeRoleWithWebIdentity`. Consistent = not a network blip, and
+   not a wrong role name (different error); the token didn't match the trust policy.
+3. **CloudTrail** `lookup-events` for `AssumeRoleWithWebIdentity` → `userName` (the token's `sub`) was
+   `repo:Bewcannon1@353861317/aws-build@1489168917:ref:refs/heads/main`, but the policy expected
+   `repo:Bewcannon1/aws-build:ref:refs/heads/main`.
+4. `gh api repos/…/actions/oidc/customization/sub` confirmed `"use_immutable_subject": true`: repos
+   created since mid-2026 use the new format with permanent IDs.
+5. **Fix:** trust policy built from owner/repo **IDs** (`terraform plan` showed `~` 1 to change), apply,
+   re-run → ✅. The `test/oidc-denied` run was still refused, as intended.
+
+**Lesson:** when a security check refuses you, don't loosen the policy until it passes. Find out
+exactly what the system *received* (CloudTrail) and match that precisely.
+
+---
+
 ## Glossary
 
 - **CLI**: command-line interface; a program you control by typing commands.
