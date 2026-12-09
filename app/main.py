@@ -28,4 +28,4 @@ def read_root() -> dict[str, str]:
 @app.get("/health")
 def health() -> dict[str, str]:
     """Health check. The load balancer calls this every few seconds; a 200 means "I'm alive"."""
-    return {"status": "ok"}
+    return {"status": "broken"}
