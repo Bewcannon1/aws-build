@@ -9,6 +9,17 @@
 #   4. If everything matches, STS returns credentials that expire in about 1 hour.
 # Nothing secret is ever stored in GitHub, so there's nothing to leak or rotate.
 
+# The start of the token's "sub" (subject) claim for our repo. Repos created on
+# GitHub since mid-2026 use the IMMUTABLE format: names PLUS permanent numeric IDs,
+#   repo:OWNER@OWNER_ID/REPO@REPO_ID:...
+# (older repos use just repo:OWNER/REPO:...). We learned this the hard way:
+# CloudTrail showed the real claim when the old-format trust policy refused us.
+locals {
+  github_owner      = split("/", var.github_repo)[0]
+  github_repo_name  = split("/", var.github_repo)[1]
+  github_sub_prefix = "repo:${local.github_owner}@${var.github_owner_id}/${local.github_repo_name}@${var.github_repo_id}"
+}
+
 # Tell AWS to trust tokens signed by GitHub Actions. One per AWS account.
 resource "aws_iam_openid_connect_provider" "github" {
   url            = "https://token.actions.githubusercontent.com"
@@ -41,7 +52,7 @@ data "aws_iam_policy_document" "github_trust" {
       test     = "StringEquals"
       variable = "token.actions.githubusercontent.com:sub"
       values = [
-        "repo:${var.github_repo}:ref:refs/heads/main",
+        "${local.github_sub_prefix}:ref:refs/heads/main",
       ]
     }
   }
