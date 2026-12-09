@@ -46,7 +46,7 @@ This is my running notebook for the course. Each phase gets a section with
 | – | Environment setup | Docker, git, gh, AWS CLI, Terraform installed and configured |
 | 0 | AWS account basics | Root MFA, an SSO admin user, `aws` CLI login via SSO, a $10/month budget alert |
 | 1 | The app | FastAPI app with `/` (version + commit SHA) and `/health`, unit tests, running locally |
-| 2 | Docker | Multi-stage Dockerfile (non-root), `.dockerignore`, `docker-compose.yml` |
+| 2 | Docker | Multi-stage Dockerfile (non-root), `.dockerignore`, `compose.yaml` |
 | 3 | Git + GitHub | GitHub repo, branches, pull requests, protected `main` |
 | 4 | CI | GitHub Actions on every PR: lint, test, build, Trivy scan, required to merge |
 | 5 | Infrastructure as code | Terraform with S3 remote state, ECR, GitHub OIDC provider, least-privilege deploy role |
@@ -544,6 +544,132 @@ restarting an app usually lives *below* that app, in the operating system.
 
 **Lesson:** when something doesn't work, first prove *which layer* is broken (browser → port → container
 → Docker engine) before changing code. Step 3 ruled out the port in one command.
+
+---
+
+## Phase 3: Git + GitHub ✅ (2026-12-08)
+
+### Summary
+
+- **Built:** a git repository with LF line endings enforced by `.gitattributes`, pushed to a **public**
+  GitHub repo (https://github.com/Bewcannon1/aws-build), with a ruleset `protect-main` that forces
+  every change through a pull request.
+- **Did:** logged in with `gh`, switched commit email to GitHub's private noreply address, made the
+  first commit, then shipped a README the real way: branch → commit → push → PR #1 → squash merge.
+- **Proved:** a direct `git push` to `main` is now rejected (`GH013: Repository rule violations`).
+- **Big idea:** `main` is what gets deployed. From Phase 7 on, *merging a PR is a deployment*, so the
+  PR is the gate where review (and from Phase 4, automated checks) happens.
+
+### Check questions (with answers)
+
+1. *Get a change to the app's message into `main`: steps and commands?* My first answer (edit, commit,
+   push) missed two things: **`git add`** (a commit only includes what's staged) and the **branch + PR**,
+   since pushing straight to `main` is now rejected by the ruleset. The full flow:
+   `git switch main` → `git pull` → `git switch -c feature/new-message` → edit `app/main.py`
+   (and its test!) → `git status` → `git add app/main.py` → `git commit -m "..."` →
+   `git push -u origin feature/new-message` → `gh pr create --fill` → review the diff →
+   `gh pr merge --squash --delete-branch` → `git pull`.
+2. *`add` vs `commit` vs `push`?* `git add` puts the **current version** of a file into the staging area
+   (you re-add after every edit, not just once). `git commit` saves the staged changes as a snapshot
+   **on your laptop only**. `git push` uploads your commits to GitHub. Nothing leaves your machine
+   until you push.
+3. *Why the noreply email, and why is public OK?* So my personal email isn't published on every
+   commit; and public is safe because the repo holds no secrets (OIDC means no AWS keys). Caveat:
+   git keeps **all history**. If a secret is ever pushed, deleting it in a later commit doesn't
+   un-publish it; the only real fix is to **revoke/rotate** the secret immediately.
+
+### Why public?
+
+GitHub's free plan only **enforces** rulesets/branch protection and **deployment approvals**
+(Phase 7) on public repos. Public is safe here because the repo never holds secrets: AWS access
+will use OIDC (Phase 5), so there are no keys to leak. Anything ever pushed to a public repo should
+be treated as published forever.
+
+### Files
+
+| File | Purpose |
+|------|---------|
+| `.gitattributes` | Store and check out all text files with LF (Linux) line endings; keep `.ps1`/`.bat` as CRLF; mark images as binary. |
+| `README.md` | The repo's front page on GitHub (added through PR #1). |
+
+### The `protect-main` ruleset (Settings → Rules → Rulesets)
+
+| Setting | Value | Why |
+|---------|-------|-----|
+| Enforcement | Active | Rules actually apply (vs "Evaluate" = dry run). |
+| Bypass list | *empty* | Applies to admins too, including me. |
+| Target | Default branch (`main`) | |
+| Restrict deletions | ✅ | Nobody can delete `main`. |
+| Block force pushes | ✅ | Nobody can rewrite `main`'s history. |
+| Require linear history | ✅ | One straight line of commits; pairs with squash merges. |
+| Require a pull request | ✅, 0 approvals, squash only | No direct pushes. 0 approvals because you can't approve your own PR (a team would use ≥1). |
+| Require status checks | *not yet* | Added in Phase 4 once CI exists. |
+
+Also in Settings → General: only **squash merging** allowed, **automatically delete head branches** on.
+
+### Commands
+
+```powershell
+# One-time setup
+gh auth login                                   # GitHub.com, HTTPS, yes, web browser
+gh api user --jq '\"\(.id)+\(.login)@users.noreply.github.com\"'   # print my noreply email
+git config --global user.email "<id>+<user>@users.noreply.github.com"
+git config --global fetch.prune true            # auto-forget branches deleted on GitHub
+
+# Create the repo
+git init
+git status                                      # ALWAYS look before committing
+git add .
+git commit -m "Initial commit: FastAPI app, tests and Docker setup"
+gh repo create aws-build --public --source=. --remote=origin --push
+
+# The everyday flow (GitHub Flow)
+git switch main
+git pull                                        # start from the latest main
+git switch -c docs/add-readme                   # new branch
+#   ...edit files...
+git status
+git add README.md
+git commit -m "Add README with local run instructions"
+git push -u origin docs/add-readme              # -u: link the local branch to GitHub's
+gh pr create --fill                             # open a PR from the commit message
+gh pr view --web                                # review "Files changed" in the browser
+gh pr merge --squash --delete-branch            # merge, clean up, switch back to main
+git pull
+git log --oneline
+
+# Useful extras
+git branch -a                                   # local + GitHub branches
+git fetch --prune                               # drop stale GitHub branch names
+git reset --soft origin/main                    # undo local commits not on GitHub (keeps file changes)
+```
+
+### Concepts
+
+- **Version control / git**: records snapshots of a project over time so you can see who changed
+  what, when and why, and go back.
+- **Repository (repo)**: a folder git tracks; the history lives in the hidden `.git` folder.
+- **Working directory → staging area → commit**: you edit files (working directory), choose what goes
+  into the next snapshot with `git add` (staging area), and save it with `git commit`.
+- **Commit / SHA**: one snapshot with a message; identified by a SHA like `7daffad` (short form of a
+  40-character ID). This is the `GIT_SHA` the app will report once deployed.
+- **Branch**: a movable label pointing at a line of commits; lets you work without touching `main`.
+- **Remote / `origin`**: the copy of the repo on GitHub; `origin` is its default nickname.
+- **Push / pull / fetch**: push uploads your commits; fetch downloads GitHub's latest without changing
+  your files; pull = fetch + update your current branch.
+- **Pull request (PR)**: a proposal to merge a branch into `main`, with the diff, discussion and checks.
+- **Diff**: the line-by-line difference between two versions (green = added, red = removed).
+- **Squash merge**: combine all of a branch's commits into one commit on `main`; keeps history clean
+  (one commit per PR, with `(#1)` linking back to the PR).
+- **GitHub Flow**: branch → commit → push → PR → review/checks → merge → delete branch.
+- **Ruleset / branch protection**: rules GitHub enforces on branches (require PRs, block force pushes…).
+- **Force push**: overwriting history on the remote; dangerous on shared branches.
+- **Linear history**: no merge commits; `main` is a straight line.
+- **Line endings (CRLF vs LF)**: Windows ends lines with `\r\n`, Linux with `\n`; mixing them breaks
+  Linux scripts and makes noisy diffs. `.gitattributes` normalizes them.
+- **noreply email**: a GitHub-provided address used as commit author so your real email isn't public.
+- **Stale remote-tracking branch**: your laptop's cached record of a GitHub branch that no longer
+  exists; cleared with `git fetch --prune`.
 
 ---
 
